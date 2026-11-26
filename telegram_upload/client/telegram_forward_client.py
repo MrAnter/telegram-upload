@@ -1,4 +1,5 @@
 import os
+import re
 import time
 import json
 import click
@@ -300,6 +301,81 @@ class TelegramForwardClient(TelegramClient):
         click.echo(f"\nSuccessfully processed {total_forwarded_in_session} messages. Run timestamp updated.")
 
         return total_forwarded_in_session
+
+    # region Linked channels
+
+    # t.me/<username>, t.me/<username>/<post>, t.me/+<hash>, t.me/joinchat/<hash>
+    _TME_LINK_RE = re.compile(
+        r'(?:https?://)?(?:t|telegram)\.me/(\+|joinchat/)?([A-Za-z0-9_-]+)', re.IGNORECASE)
+    # Paths of t.me that are not usernames.
+    _TME_RESERVED = {'s', 'c', 'addlist', 'share', 'proxy', 'socks', 'iv', 'boost', 'addstickers',
+                     'addemoji', 'login', 'setlanguage', 'contact', 'bg', 'addtheme', 'invoice', 'm'}
+
+    @staticmethod
+    def _message_urls(message):
+        """Returns the raw text plus every hidden URL (text links, URL buttons) of a message."""
+        chunks = [message.raw_text or '']
+        for entity in message.entities or []:
+            url = getattr(entity, 'url', None)
+            if url:
+                chunks.append(url)
+        markup = getattr(message, 'reply_markup', None)
+        for row in getattr(markup, 'rows', None) or []:
+            for button in row.buttons:
+                url = getattr(button, 'url', None)
+                if url:
+                    chunks.append(url)
+        return chunks
+
+    def collect_linked_public_channels(self, source_entity):
+        """Scans a channel for t.me links and returns the public channel usernames it links to.
+
+        Private invite links are only counted: reading a private channel requires joining it.
+        """
+        own_username = (getattr(source_entity, 'username', None) or '').lower()
+        usernames = []
+        seen = set()
+        private_links = set()
+        # Oldest first, so the children keep the order in which the parent announced them.
+        for message in self.iter_messages(source_entity, reverse=True):
+            for chunk in self._message_urls(message):
+                for invite, name in self._TME_LINK_RE.findall(chunk):
+                    if invite:
+                        private_links.add(name)
+                        continue
+                    key = name.lower()
+                    if (key in self._TME_RESERVED or key == own_username or key in seen
+                            or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]{3,31}', name)):
+                        continue
+                    seen.add(key)
+                    usernames.append(name)
+        return usernames, len(private_links)
+
+    def forward_from_chat_and_linked(self, source_chat, destination_chat, files_only=False, topic_name=None):
+        """Forwards from source_chat and then from every public channel it links to."""
+        total = self.forward_messages_from_chat(source_chat, destination_chat, files_only, topic_name)
+
+        source_entity = self._resolve_entity_with_flood_wait(source_chat)
+        if not source_entity:
+            return total
+        usernames, private_count = self.collect_linked_public_channels(source_entity)
+        click.echo(f"\nFound {len(usernames)} linked public chat(s) in the source.")
+        if private_count:
+            click.echo(f"Skipping {private_count} private invite link(s): they can only be read by joining.")
+
+        for name in usernames:
+            url = f"https://t.me/{name}"
+            entity = self._resolve_entity_with_flood_wait(url)
+            if entity is None:
+                continue
+            if not isinstance(entity, types.Channel):
+                click.echo(f"Skipping '{url}': not a channel or group.")
+                continue
+            click.echo(f"\n--- Linked chat: {url} ---")
+            total += self.forward_messages_from_chat(url, destination_chat, files_only, topic_name)
+        return total
+
+    # endregion
 
     def _update_channel_state(self, channel_key, last_run, last_message_id):
         self._state['channels'][channel_key] = {

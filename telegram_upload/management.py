@@ -304,12 +304,18 @@ def message_file_info(message):
 @click.option('--config', default=None, help='Configuration file to use.')
 @click.option('--proxy', default=None, help='Use an http proxy, socks4, socks5 or mtproxy.')
 @click.option('--files-only', is_flag=True, help='Forward only messages that contain files/documents.')
-def forward(from_, to, topic_name, config, proxy, files_only):
+@click.option('--follow-links', is_flag=True,
+              help='Also forward from every public channel linked in the source (t.me/<username>). '
+                   'Private invite links are skipped, since reading them requires joining.')
+def forward(from_, to, topic_name, config, proxy, files_only, follow_links):
     """Forward new messages from a single chat to a destination."""
     client = TelegramManagerClient(config or default_config(), proxy=proxy)
     client.start()
 
-    total_forwarded = client.forward_messages_from_chat(from_, to, files_only, topic_name)
+    if follow_links:
+        total_forwarded = client.forward_from_chat_and_linked(from_, to, files_only, topic_name)
+    else:
+        total_forwarded = client.forward_messages_from_chat(from_, to, files_only, topic_name)
 
     click.echo(f"\nDone. Total new messages forwarded in this session: {total_forwarded}")
 
