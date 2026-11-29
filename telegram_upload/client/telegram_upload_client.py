@@ -24,6 +24,8 @@ RETRIES = 3
 MAX_RECONNECT_RETRIES = get_environment_integer('TELEGRAM_UPLOAD_MAX_RECONNECT_RETRIES', 5)
 RECONNECT_TIMEOUT = get_environment_integer('TELEGRAM_UPLOAD_RECONNECT_TIMEOUT', 5)
 MIN_RECONNECT_WAIT = get_environment_integer('TELEGRAM_UPLOAD_MIN_RECONNECT_WAIT', 2)
+PART_TIMEOUT = get_environment_integer('TELEGRAM_UPLOAD_PART_TIMEOUT', 60)
+UPLOAD_CONNECT_TIMEOUT = get_environment_integer('TELEGRAM_UPLOAD_CONNECT_TIMEOUT', 20)
 
 
 class TelegramUploadClient(TelegramClient):
@@ -36,19 +38,42 @@ class TelegramUploadClient(TelegramClient):
         super().__init__(*args, **kwargs)
 
     async def _upload_requesters(self):
-        # A single connection tops out around 55 Mbit/s no matter how many
-        # parts are in flight; throughput scales with connections instead.
-        while len(self._upload_senders) < UPLOAD_SENDERS - 1:
-            sender = MTProtoSender(self.session.auth_key, loggers=self._log)
-            await sender.connect(self._connection(
-                self.session.server_address, self.session.port, self.session.dc_id,
-                loggers=self._log, proxy=self._proxy, local_addr=self._local_addr))
-            self._upload_senders.append(sender)
+        # Recovery is coordinated across the whole window, not individual senders.
+        try:
+            while len(self._upload_senders) < UPLOAD_SENDERS - 1:
+                sender = MTProtoSender(self.session.auth_key, loggers=self._log,
+                                       retries=0, auto_reconnect=False)
+                try:
+                    await asyncio.wait_for(sender.connect(self._connection(
+                        self.session.server_address, self.session.port, self.session.dc_id,
+                        loggers=self._log, proxy=self._proxy, local_addr=self._local_addr)),
+                        UPLOAD_CONNECT_TIMEOUT)
+                except BaseException:
+                    await self._disconnect_upload_sender(sender)
+                    raise
+                self._upload_senders.append(sender)
+        except BaseException:
+            await self._close_upload_senders()
+            raise
         return [self, *self._upload_senders]
+
+    @staticmethod
+    def _consume_disconnect_result(future):
+        # Transport failures are already handled through the upload requests.
+        # Retrieve the separate lifecycle result so it cannot become unhandled.
+        if not future.cancelled():
+            future.exception()
+
+    async def _disconnect_upload_sender(self, sender):
+        try:
+            await asyncio.wait_for(sender.disconnect(), RECONNECT_TIMEOUT)
+        finally:
+            sender.disconnected.add_done_callback(self._consume_disconnect_result)
 
     async def _close_upload_senders(self):
         senders, self._upload_senders = self._upload_senders, []
-        await asyncio.gather(*(s.disconnect() for s in senders), return_exceptions=True)
+        await asyncio.gather(*(self._disconnect_upload_sender(s) for s in senders),
+                             return_exceptions=True)
 
     def forward_to(self, message, destinations):
         for destination in destinations:
@@ -309,59 +334,81 @@ class TelegramUploadClient(TelegramClient):
             self._log[__name__].info('Uploading file of %d bytes in %d chunks of %d',
                                     file_size, part_count, part_size)
 
-            requesters = await self._upload_requesters() if is_big else [self]
-            pos = 0
-            for part_index in range(part_count):
-                # Read the file by in chunks of size part_size. Reading in a
-                # thread keeps the event loop free: a blocking read stalls the
-                # parts already in flight waiting for their response.
-                part = await helpers._maybe_await(
-                    await asyncio.to_thread(stream.read, part_size))
+            confirmed = 0
+            part_index = 0
+            try:
+                while part_index < part_count:
+                    pending = []
+                    for _ in range(min(max(1, self.parallel_upload_blocks), part_count - part_index)):
+                        part = await asyncio.to_thread(stream.read, part_size)
+                        if not isinstance(part, bytes):
+                            raise TypeError('The file must be opened in binary mode.')
+                        expected = min(part_size, file_size - part_index * part_size)
+                        if len(part) != expected:
+                            raise ValueError('The file changed or could not be read completely.')
+                        if key and iv:
+                            part = AES.encrypt_ige(part, key, iv)
+                        if not is_big:
+                            hash_md5.update(part)
+                        request = (functions.upload.SaveBigFilePartRequest(
+                            file_id, part_index, part_count, part) if is_big else
+                            functions.upload.SaveFilePartRequest(file_id, part_index, part))
+                        pending.append((request, expected))
+                        part_index += 1
+                    for attempt in range(MAX_RECONNECT_RETRIES + 1):
+                        tasks = []
+                        try:
+                            requesters = await self._upload_requesters() if is_big else [self]
 
-                if not isinstance(part, bytes):
-                    raise TypeError(
-                        'file descriptor returned {}, not bytes (you must '
-                        'open the file in bytes mode)'.format(type(part)))
+                            async def send(slot, item):
+                                nonlocal confirmed
+                                request, size = item
+                                requester = requesters[slot % len(requesters)]
+                                result = await asyncio.wait_for(
+                                    requester(request) if requester is self else requester.send(request),
+                                    PART_TIMEOUT)
+                                if result is not True:
+                                    raise RuntimeError('Telegram did not acknowledge the file part.')
+                                confirmed += size
+                                if progress_callback:
+                                    await helpers._maybe_await(progress_callback(confirmed, file_size))
+                                return True
 
-                # `file_size` could be wrong in which case `part` may not be
-                # `part_size` before reaching the end.
-                if len(part) != part_size and part_index < part_count - 1:
-                    raise ValueError(
-                        'read less than {} before reaching the end; either '
-                        '`file_size` or `read` are wrong'.format(part_size))
-
-                pos += len(part)
-
-                # Encryption part if needed
-                if key and iv:
-                    part = AES.encrypt_ige(part, key, iv)
-
-                if not is_big:
-                    # Bit odd that MD5 is only needed for small files and not
-                    # big ones with more chance for corruption, but that's
-                    # what Telegram wants.
-                    hash_md5.update(part)
-
-                # The SavePartRequest is different depending on whether
-                # the file is too large or not (over or less than 10MB)
-                if is_big:
-                    request = functions.upload.SaveBigFilePartRequest(
-                        file_id, part_index, part_count, part)
-                else:
-                    request = functions.upload.SaveFilePartRequest(
-                        file_id, part_index, part)
-                await self.upload_semaphore.acquire()
-                self.loop.create_task(
-                    self._send_file_part(request, part_index, part_count, pos, file_size,
-                                        progress_callback,
-                                        requester=requesters[part_index % len(requesters)]),
-                    name=f"telegram-upload-file-{part_index}"
-                )
-            # Wait for all tasks to finish
-            await asyncio.wait([
-                task for task in asyncio.all_tasks() if task.get_name().startswith(f"telegram-upload-file-")
-            ])
-            await self._close_upload_senders()
+                            tasks = [asyncio.create_task(send(slot, item))
+                                     for slot, item in enumerate(pending)]
+                            results = await asyncio.gather(*tasks, return_exceptions=True)
+                        except (ConnectionError, OSError, EOFError, asyncio.TimeoutError, InvalidBufferError) as error:
+                            results = [error] * len(pending)
+                        finally:
+                            for task in tasks:
+                                if not task.done():
+                                    task.cancel()
+                            await asyncio.gather(*tasks, return_exceptions=True)
+                        failed = [item for item, result in zip(pending, results) if result is not True]
+                        errors = [result for result in results if result is not True]
+                        if not failed:
+                            break
+                        for error in errors:
+                            transient = isinstance(error, (ConnectionError, OSError, EOFError, asyncio.TimeoutError,
+                                                           InvalidBufferError, FloodWaitError))
+                            if not transient or attempt == MAX_RECONNECT_RETRIES:
+                                raise error
+                        delay = max(10 * 2 ** attempt,
+                                    max((e.seconds for e in errors if isinstance(e, FloodWaitError)), default=0))
+                        click.echo(f'Telegram connection interrupted or rate limited: waiting {delay} s before '
+                                   f'retrying {len(failed)} unacknowledged parts.', err=True)
+                        await self._close_upload_senders()
+                        await asyncio.wait_for(self.disconnect(), UPLOAD_CONNECT_TIMEOUT)
+                        await asyncio.sleep(delay)
+                        # Rebuild the sender pool on the next attempt, after the cooldown.
+                        try:
+                            await asyncio.wait_for(self.connect(), UPLOAD_CONNECT_TIMEOUT)
+                        except (ConnectionError, OSError, EOFError, asyncio.TimeoutError, InvalidBufferError):
+                            # The next attempt still has a bounded timeout.
+                            pass
+                        pending = failed
+            finally:
+                await self._close_upload_senders()
         if is_big:
             return types.InputFileBig(file_id, part_count, file_name)
         else:
